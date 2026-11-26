@@ -16,6 +16,9 @@ curl -sS -X POST "${BASE_URL}/api/v1/assessments" \
   --data-binary @examples/request.json
 echo
 
+echo "== certified production + independent review demo =="
+"${SCRIPT_DIR}/certified_review_demo.sh"
+
 echo "== 100000-shift boundary =="
 curl -sS -X POST "${BASE_URL}/evaluate" \
   -H 'Content-Type: application/json' \

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections import deque
 from dataclasses import dataclass, field
 from fractions import Fraction
@@ -66,6 +67,7 @@ class BoundResult:
     schedule: list[list[int]]
     baseline_rate: Fraction
     current_rate: Fraction
+    certificate: dict | None = None
 
     def as_dict(self) -> dict:
         diff = self.difference
@@ -74,7 +76,7 @@ class BoundResult:
             "denominator": diff.denominator,
             "fraction": format_fraction(diff),
         }
-        return {
+        result = {
             "kind": self.kind,
             "difference": diff_obj,
             # Convenience aliases for clients that expect a scalar field.
@@ -89,6 +91,9 @@ class BoundResult:
             "schedule_matrix": self.schedule,
             "table": self.schedule,
         }
+        if self.certificate is not None:
+            result["optimality_certificate"] = self.certificate
+        return result
 
 
 @dataclass
@@ -296,9 +301,25 @@ class _MinCostFlow:
         self.graph[target].append(backward)
         return forward
 
-    def min_cost_flow(self, source: int, sink: int, required: int) -> tuple[int, Fraction]:
+    def min_cost_flow(
+        self, source: int, sink: int, required: int
+    ) -> tuple[int, Fraction, list[Fraction]]:
+        """Successive shortest-path min-cost flow.
+
+        Returns the carried flow, its exact total cost, and the final dual
+        potentials ``h`` maintained as the running sum of shortest-path
+        distances. For every residual edge with remaining capacity the
+        potentials satisfy non-negative reduced cost
+        ``cost + h[u] - h[v] >= 0``, and every edge carrying flow has zero
+        reduced cost (complementary slackness). They therefore form an exact
+        optimality certificate without any extra solver run. Vertices never
+        reached by an augmentation keep potential zero, which stays feasible
+        because all their incident residual edges are saturated reverses whose
+        reduced costs are the non-negative negation of the forward edge's.
+        """
         flow = 0
         total_cost = Fraction(0)
+        potentials = [Fraction(0) for _ in range(self.n)]
 
         while flow < required:
             dist: list[Fraction | None] = [None] * self.n
@@ -306,9 +327,10 @@ class _MinCostFlow:
             previous_edge = [-1] * self.n
             dist[source] = Fraction(0)
 
-            # Bellman-Ford is more than fast enough: at most 8 row/column
-            # categories means only a handful of vertices and edges. It also
-            # handles the initially negative cell costs exactly.
+            # Shortest paths in the current reduced-cost network
+            # c'(u, v) = cost + h[u] - h[v], which stays non-negative by the
+            # potential invariant. Bellman-Ford is tiny here (at most a handful
+            # of row/column vertices) and remains exact with Fraction costs.
             for _ in range(max(1, self.n - 1)):
                 changed = False
                 for v in range(self.n):
@@ -319,7 +341,8 @@ class _MinCostFlow:
                     for edge_index, edge in enumerate(self.graph[v]):
                         if edge.cap <= 0:
                             continue
-                        candidate = dv + edge.cost
+                        reduced_cost = edge.cost + potentials[v] - potentials[edge.to]
+                        candidate = dv + reduced_cost
                         if dist[edge.to] is None or candidate < dist[edge.to]:
                             dist[edge.to] = candidate
                             previous_vertex[edge.to] = v
@@ -330,6 +353,14 @@ class _MinCostFlow:
 
             if dist[sink] is None:
                 break
+
+            # Accumulate reduced shortest-path distances into the potentials.
+            # The triangle inequality keeps every reduced cost non-negative,
+            # and edges on an augmenting path end with exactly zero reduced
+            # cost, which is the complementary slackness condition.
+            for v in range(self.n):
+                if dist[v] is not None:
+                    potentials[v] += dist[v]
 
             added = required - flow
             v = sink
@@ -345,7 +376,11 @@ class _MinCostFlow:
                 break
 
             assert dist[sink] is not None
-            total_cost += added * dist[sink]
+            # The actual (original-cost) shortest path length equals the
+            # change in the sink potential, since the source potential stays
+            # zero (dist[source] = 0 every iteration).
+            path_cost = potentials[sink] - potentials[source]
+            total_cost += added * path_cost
             flow += added
 
             v = sink
@@ -357,7 +392,7 @@ class _MinCostFlow:
                 self.graph[v][edge.rev].cap += added
                 v = pv
 
-        return flow, total_cost
+        return flow, total_cost, potentials
 
 
 # ---------------------------------------------------------------------------
@@ -540,7 +575,7 @@ def _extreme_schedule(
     request: AssessmentRequest,
     coefficients: list[list[Fraction]],
     minimize: bool,
-) -> tuple[list[list[int]], Fraction]:
+) -> tuple[list[list[int]], Fraction, dict]:
     m = len(request.row_totals)
     n = len(request.column_totals)
     total = sum(request.row_totals)
@@ -576,7 +611,7 @@ def _extreme_schedule(
         edge = mcf.add_edge(row_start + i, col_start + j, residual_total, cost)
         edge_refs[(i, j)] = edge
 
-    sent, flow_cost = mcf.min_cost_flow(source, sink, residual_total)
+    sent, flow_cost, potentials = mcf.min_cost_flow(source, sink, residual_total)
     if sent != residual_total:
         # validate_schedule_shape should have caught this before optimization.
         raise ScheduleConflictError(
@@ -607,7 +642,52 @@ def _extreme_schedule(
         # flow_cost is min of -sum(x * d), so negate it to recover max sum.
         objective_sum = fixed_objective - flow_cost
 
-    return table, objective_sum
+    # Dual optimality certificate: potentials accumulated by the successive
+    # shortest-path solver. They satisfy non-negative reduced costs on every
+    # residual edge that can carry flow (i.e. whose row and column both have
+    # positive residual supply/demand) and complementary slackness on every
+    # edge the witness uses. Edges incident to a zero-residual row/column can
+    # never carry flow and are emitted as null, outside the certificate scope.
+    active_cells = {
+        (i, j)
+        for (i, j) in edge_refs
+        if row_residual[i] > 0 and col_residual[j] > 0
+    }
+    reduced_costs = {
+        (i, j): (
+            edge.cost
+            + potentials[row_start + i]
+            - potentials[col_start + j]
+        )
+        for (i, j), edge in edge_refs.items()
+        if (i, j) in active_cells
+    }
+    # The dual bound of the min-cost residual flow equals the carried flow cost
+    # at optimum; store it so reviewers can recompute the bound independently.
+    dual_bound = (
+        sum(amount * potentials[col_start + j] for j, amount in enumerate(col_residual))
+        - sum(amount * potentials[row_start + i] for i, amount in enumerate(row_residual))
+    )
+    certificate = {
+        "kind": "min_cost_flow_dual",
+        "direction": "minimize" if minimize else "maximize",
+        "row_potentials": [fraction_dict(potentials[row_start + i]) for i in range(m)],
+        "column_potentials": [fraction_dict(potentials[col_start + j]) for j in range(n)],
+        "reduced_costs": [
+            [
+                fraction_dict(reduced_costs[(i, j)]) if (i, j) in active_cells else None
+                for j in range(n)
+            ]
+            for i in range(m)
+        ],
+        "fixed_objective": fraction_dict(fixed_objective),
+        "dual_bound": fraction_dict(dual_bound),
+        "signed_flow_cost": fraction_dict(flow_cost),
+        "residual_total": residual_total,
+        "total_scheduled_shifts": total,
+    }
+
+    return table, objective_sum, certificate
 
 
 def _rates_for_table(
@@ -638,21 +718,125 @@ def _rates_for_table(
     return baseline / total, current / total
 
 
-def assess(request: AssessmentRequest) -> AssessmentResult:
-    conflicts = validate_schedule_shape(request)
-    if conflicts:
-        raise ScheduleConflictError("排班记录不一致，无法构造任何符合条件的排班表。", conflicts)
+def _check_produced_certificate(
+    request: AssessmentRequest,
+    coefficients: list[list[Fraction]],
+    table: list[list[int]],
+    certificate: dict,
+    minimize: bool,
+    objective_sum: Fraction,
+) -> None:
+    """Defensive self-check: every produced certificate must already verify."""
+    row_pot = [fraction_from_dict(value) for value in certificate["row_potentials"]]
+    col_pot = [fraction_from_dict(value) for value in certificate["column_potentials"]]
+    reduced = [
+        [
+            None if value is None else fraction_from_dict(value)
+            for value in row
+        ]
+        for row in certificate["reduced_costs"]
+    ]
+    fixed = request.fixed_cells
+    m = len(request.row_totals)
+    n = len(request.column_totals)
+    row_residual = list(request.row_totals)
+    col_residual = list(request.column_totals)
+    for (i, j), value in fixed.items():
+        row_residual[i] -= value
+        col_residual[j] -= value
+    residual_total = sum(row_residual)
 
-    total = sum(request.row_totals)
-    if not (MIN_TOTAL <= total <= MAX_TOTAL):
-        # Parsing normally checks this, but keep the domain boundary explicit.
-        raise RequestDataError(
-            f"标准排班总数必须在 {MIN_TOTAL} 到 {MAX_TOTAL} 之间。",
-            [{"code": "total_out_of_range", "total": total}],
-        )
+    for i in range(m):
+        for j in range(n):
+            if (i, j) in fixed:
+                continue
+            edge_cost = coefficients[i][j] if minimize else -coefficients[i][j]
+            expected_rc = edge_cost + row_pot[i] - col_pot[j]
 
-    possible = find_possible_positive_cells(request)
+            # A cell whose row or column has no residual supply/demand can
+            # never carry flow; it must be outside the certificate (null) and
+            # the witness must put nothing there.
+            if row_residual[i] <= 0 or col_residual[j] <= 0:
+                if reduced[i][j] is not None:
+                    raise AssessmentError("零残量行/列的格不应携带凭证缩减费用。")
+                if table[i][j] != 0:
+                    raise AssessmentError("零残量行/列的格不应出现排班。")
+                continue
 
+            if reduced[i][j] != expected_rc:
+                raise AssessmentError("最优性凭证的缩减费用与势不一致。")
+            assert reduced[i][j] is not None
+            # Only edges with remaining residual capacity must have
+            # non-negative reduced cost. A saturated edge (witness flow fills
+            # the whole residual capacity of that cell) may have a negative
+            # reduced cost; its reverse residual edge then has the negated,
+            # non-negative reduced cost. Complementary slackness below already
+            # forces rc == 0 whenever the witness puts flow on the cell.
+            flow = table[i][j]
+            if flow < residual_total and reduced[i][j] < 0:
+                raise AssessmentError("最优性凭证出现负缩减费用。")
+            if flow > 0 and reduced[i][j] != 0:
+                raise AssessmentError("最优性凭证不满足互补松弛。")
+
+
+    dual_bound = fraction_from_dict(certificate["dual_bound"])
+    expected_bound = (
+        sum(col_residual[j] * col_pot[j] for j in range(n))
+        - sum(row_residual[i] * row_pot[i] for i in range(m))
+    )
+    if dual_bound != expected_bound:
+        raise AssessmentError("最优性凭证的对偶界重算不一致。")
+    # At optimum the residual dual bound equals the signed residual flow cost;
+    # adding the fixed-cell objective must reproduce the full objective sum.
+    fixed_objective = fraction_from_dict(certificate["fixed_objective"])
+    if minimize and fixed_objective + dual_bound != objective_sum:
+        raise AssessmentError("最优性凭证的对偶界未达到原问题目标值。")
+    if not minimize and fixed_objective - dual_bound != objective_sum:
+        raise AssessmentError("最优性凭证的对偶界未达到原问题目标值。")
+
+
+def fraction_from_dict(value: dict | int | str | Fraction) -> Fraction:
+    """Parse a fraction representation produced by ``fraction_dict`` exactly."""
+    if isinstance(value, Fraction):
+        return value
+    if isinstance(value, bool):
+        raise RequestDataError("分数不能是布尔值。", [{"value": value}])
+    if isinstance(value, int):
+        return Fraction(value)
+    if isinstance(value, dict):
+        numerator = value.get("numerator")
+        denominator = value.get("denominator")
+        if not isinstance(numerator, int) or isinstance(numerator, bool):
+            raise RequestDataError("分数分子必须是整数。", [{"value": value}])
+        if not isinstance(denominator, int) or isinstance(denominator, bool):
+            raise RequestDataError("分数分母必须是整数。", [{"value": value}])
+        if denominator <= 0:
+            raise RequestDataError("分数分母必须为正整数。", [{"value": value}])
+        return Fraction(numerator, denominator)
+    if isinstance(value, str):
+        text = value.strip()
+        if "/" in text:
+            num_text, den_text = text.split("/", 1)
+            if not re.fullmatch(r"[+-]?\d+", num_text.strip()) or not re.fullmatch(r"\d+", den_text.strip()):
+                raise RequestDataError("无法识别的分数字符串。", [{"value": value}])
+            denominator = int(den_text.strip())
+            if denominator <= 0:
+                raise RequestDataError("分数分母必须为正整数。", [{"value": value}])
+            return Fraction(int(num_text.strip()), denominator)
+        if re.fullmatch(r"[+-]?\d+", text):
+            return Fraction(int(text))
+    raise RequestDataError("无法识别的分数表示。", [{"value": value}])
+
+
+def find_blocked_cells(
+    request: AssessmentRequest, possible: list[list[bool]]
+) -> list[dict]:
+    """Cells that can be scheduled positive but miss a period measurement.
+
+    The check is based on the structural possibility mask, never on a specific
+    witness table, so a witness that happens to avoid such a cell cannot
+    bypass it.
+    """
     blocked: list[dict] = []
     for i in range(len(request.row_totals)):
         for j in range(len(request.column_totals)):
@@ -689,6 +873,25 @@ def assess(request: AssessmentRequest) -> AssessmentResult:
                 if request.column_labels is not None:
                     item["column_label"] = request.column_labels[j]
                 blocked.append(item)
+    return blocked
+
+
+def assess(request: AssessmentRequest, include_certificates: bool = False) -> AssessmentResult:
+    conflicts = validate_schedule_shape(request)
+    if conflicts:
+        raise ScheduleConflictError("排班记录不一致，无法构造任何符合条件的排班表。", conflicts)
+
+    total = sum(request.row_totals)
+    if not (MIN_TOTAL <= total <= MAX_TOTAL):
+        # Parsing normally checks this, but keep the domain boundary explicit.
+        raise RequestDataError(
+            f"标准排班总数必须在 {MIN_TOTAL} 到 {MAX_TOTAL} 之间。",
+            [{"code": "total_out_of_range", "total": total}],
+        )
+
+    possible = find_possible_positive_cells(request)
+
+    blocked = find_blocked_cells(request, possible)
 
     if blocked:
         raise MissingMeasurementError(
@@ -703,8 +906,8 @@ def assess(request: AssessmentRequest) -> AssessmentResult:
         for i in range(m)
     ]
 
-    min_table, min_sum = _extreme_schedule(request, coefficients, minimize=True)
-    max_table, max_sum = _extreme_schedule(request, coefficients, minimize=False)
+    min_table, min_sum, min_certificate = _extreme_schedule(request, coefficients, minimize=True)
+    max_table, max_sum, max_certificate = _extreme_schedule(request, coefficients, minimize=False)
 
     min_diff = min_sum / total
     max_diff = max_sum / total
@@ -720,6 +923,15 @@ def assess(request: AssessmentRequest) -> AssessmentResult:
     if min_diff > max_diff:
         raise AssessmentError("内部极值顺序错误。")
 
+    # The dual certificates are always produced and self-validated here; they
+    # are only attached to the response when the caller explicitly asks for them.
+    _check_produced_certificate(
+        request, coefficients, min_table, min_certificate, True, min_sum
+    )
+    _check_produced_certificate(
+        request, coefficients, max_table, max_certificate, False, max_sum
+    )
+
     return AssessmentResult(
         total=total,
         minimum=BoundResult(
@@ -728,6 +940,7 @@ def assess(request: AssessmentRequest) -> AssessmentResult:
             schedule=min_table,
             baseline_rate=min_base_rate,
             current_rate=min_current_rate,
+            certificate=min_certificate if include_certificates else None,
         ),
         maximum=BoundResult(
             kind="maximum",
@@ -735,6 +948,7 @@ def assess(request: AssessmentRequest) -> AssessmentResult:
             schedule=max_table,
             baseline_rate=max_base_rate,
             current_rate=max_current_rate,
+            certificate=max_certificate if include_certificates else None,
         ),
         possible_positive=possible,
     )

@@ -10,6 +10,7 @@ from .core import (
     RequestDataError,
     ScheduleConflictError,
 )
+from .review import VerificationError, review
 from .service import calculate
 
 app = FastAPI(
@@ -17,9 +18,36 @@ app = FastAPI(
     description=(
         "提交行列合计、少数已知格班次数以及两期各格实测/准点班次；"
         "枚举所有符合排班记录的非负整数表对应的线性极值，返回精确分数与见证表。"
+        "可选附带最优性凭证，并由独立复核接口仅凭原请求与带凭证结果完成复核。"
     ),
     version=__version__,
 )
+
+
+def _truthy(value: str | None) -> bool:
+    return value in {"1", "true", "yes", "on"}
+
+
+def _certificates_requested(request: Request, payload: dict) -> bool:
+    """Certificates are opt-in: query flag or a truthy body field."""
+    query = request.query_params
+    if _truthy(query.get("certificates")) or _truthy(query.get("include_certificates")):
+        return True
+    for key in (
+        "include_certificates",
+        "include_optimality_certificates",
+        "with_certificates",
+        "need_certificates",
+        "certificates",
+    ):
+        value = payload.get(key)
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str) and _truthy(value.strip().lower()):
+            return True
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value == 1:
+            return True
+    return False
 
 
 def _error_content(exc: AssessmentError) -> dict:
@@ -32,6 +60,10 @@ def _error_content(exc: AssessmentError) -> dict:
         # Explicit alias for clients using the longer descriptive name.
         content["missing_measurement_cells"] = exc.blocked_cells
         content["result_available"] = False
+    elif isinstance(exc, VerificationError):
+        content["reasons"] = exc.reasons
+        content["details"] = exc.reasons
+        content["verified"] = False
     elif isinstance(exc, ScheduleConflictError):
         content["conflicts"] = exc.details
         content["details"] = exc.details
@@ -64,6 +96,9 @@ async def root_info() -> dict:
             "POST /api/v1/assessments",
             "POST /api/v1/evaluate",
             "POST /evaluate",
+            "POST /api/v1/reviews",
+            "POST /api/v1/review",
+            "POST /review",
         ],
     }
 
@@ -86,9 +121,31 @@ async def evaluate(request: Request) -> JSONResponse:
         payload = await request.json()
     except Exception as exc:  # FastAPI normally handles malformed JSON; keep a clear body.
         raise RequestDataError("请求体不是合法的 JSON 对象。") from exc
+    if not isinstance(payload, dict):
+        raise RequestDataError("请求体必须是 JSON 对象。")
 
-    body = calculate(payload)
+    include_certificates = _certificates_requested(request, payload)
+    body = calculate(payload, include_certificates=include_certificates)
 
     # Optional envelope mode for clients that prefer business outcomes with
     # HTTP 200. Standard calls use 409/422 for rejection scenarios.
+    return JSONResponse(status_code=200, content=body)
+
+
+@app.post(
+    "/api/v1/reviews",
+    summary="仅凭原请求与带最优性凭证的结果复核，不重跑极值求解",
+)
+@app.post("/api/v1/review", include_in_schema=False)
+@app.post("/api/reviews", include_in_schema=False)
+@app.post("/api/review", include_in_schema=False)
+@app.post("/reviews", include_in_schema=False)
+@app.post("/review", include_in_schema=False)
+async def review_endpoint(request: Request) -> JSONResponse:
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        raise RequestDataError("请求体不是合法的 JSON 对象。") from exc
+
+    body = review(payload)
     return JSONResponse(status_code=200, content=body)

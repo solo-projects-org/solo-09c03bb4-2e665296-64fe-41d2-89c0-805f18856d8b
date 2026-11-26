@@ -97,5 +97,144 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(response.json()["status"], "invalid_request")
 
 
+@unittest.skipIf(_CLIENT is None, "FastAPI test dependencies are not installed")
+class CertificateAndReviewApiTests(unittest.TestCase):
+    PAYLOAD = {
+        "row_totals": [2, 2, 2],
+        "column_totals": [3, 3],
+        "fixed_cells": [{"row": 0, "column": 1, "shifts": 2}],
+        "baseline": {
+            "measured_shifts": [[2, 2], [2, 2], [2, 2]],
+            "on_time_shifts": [[1, 1], [1, 1], [1, 1]],
+        },
+        "current": {
+            "measured_shifts": [[2, 2], [2, 2], [2, 2]],
+            "on_time_shifts": [[1, 1], [2, 1], [1, 2]],
+        },
+    }
+
+    def test_default_response_has_no_certificate(self):
+        response = _CLIENT.post("/api/v1/assessments", json=self.PAYLOAD)
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertNotIn("optimality_certificate", body["minimum"])
+        self.assertNotIn("certificates_included", body)
+
+    def test_certificate_query_flag_and_body_flag(self):
+        for kwargs in (
+            {"params": {"certificates": "true"}, "json": self.PAYLOAD},
+            {"params": {"include_certificates": "1"}, "json": self.PAYLOAD},
+            {"json": {**self.PAYLOAD, "include_certificates": True}},
+        ):
+            response = _CLIENT.post("/api/v1/assessments", **kwargs)
+            self.assertEqual(response.status_code, 200, response.text)
+            body = response.json()
+            self.assertTrue(body["certificates_included"])
+            self.assertIn("optimality_certificate", body["minimum"])
+            self.assertIn("optimality_certificate", body["maximum"])
+            self.assertEqual(
+                body["minimum"]["optimality_certificate"]["direction"], "minimize"
+            )
+            self.assertEqual(
+                body["maximum"]["optimality_certificate"]["direction"], "maximize"
+            )
+
+    def test_review_endpoint_verifies_genuine_result(self):
+        produced = _CLIENT.post(
+            "/api/v1/assessments",
+            params={"certificates": "true"},
+            json=self.PAYLOAD,
+        ).json()
+        for path in ("/api/v1/reviews", "/api/v1/review", "/review"):
+            response = _CLIENT.post(
+                path, json={"request": self.PAYLOAD, "result": produced}
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            body = response.json()
+            self.assertEqual(body["status"], "verified")
+            self.assertFalse(body["solver_invoked"])
+
+    def test_review_rejects_non_extremum_witness(self):
+        produced = _CLIENT.post(
+            "/api/v1/assessments",
+            params={"certificates": "true"},
+            json=self.PAYLOAD,
+        ).json()
+        # A feasible table (the max witness) relabelled as the minimum. Its
+        # difference is recomputed honestly but it is not the true minimum.
+        produced["minimum"]["schedule"] = produced["maximum"]["schedule"]
+        produced["minimum"]["difference"] = produced["maximum"]["difference"]
+        response = _CLIENT.post(
+            "/api/v1/reviews", json={"request": self.PAYLOAD, "result": produced}
+        )
+        self.assertEqual(response.status_code, 422)
+        body = response.json()
+        self.assertEqual(body["status"], "verification_failed")
+        self.assertFalse(body["verified"])
+        codes = {reason["code"] for reason in body["reasons"]}
+        self.assertTrue(
+            codes
+            & {
+                "complementary_slackness_violation",
+                "dual_bound_does_not_match_witness",
+                "negative_reduced_cost",
+            }
+        )
+
+    def test_review_rejects_missing_measurement_request(self):
+        blocked_payload = {
+            "row_totals": [2, 2],
+            "column_totals": [2, 2],
+            "baseline": {
+                "measured_shifts": [[4, 0], [2, 2]],
+                "on_time_shifts": [[3, 0], [1, 2]],
+            },
+            "current": {
+                "measured_shifts": [[0, 5], [2, 2]],
+                "on_time_shifts": [[0, 4], [2, 1]],
+            },
+        }
+        zero = {"numerator": 0, "denominator": 1, "fraction": "0/1"}
+        forged = {
+            "status": "ok",
+            "total_scheduled_shifts": 4,
+            "minimum": {
+                "difference": zero,
+                "schedule": [[0, 2], [2, 0]],
+                "optimality_certificate": {
+                    "direction": "minimize",
+                    "row_potentials": [zero, zero],
+                    "column_potentials": [zero, zero],
+                    "reduced_costs": [[zero, zero], [zero, zero]],
+                    "fixed_objective": zero,
+                    "dual_bound": zero,
+                },
+            },
+            "maximum": {
+                "difference": zero,
+                "schedule": [[0, 2], [2, 0]],
+                "optimality_certificate": {
+                    "direction": "maximize",
+                    "row_potentials": [zero, zero],
+                    "column_potentials": [zero, zero],
+                    "reduced_costs": [[zero, zero], [zero, zero]],
+                    "fixed_objective": zero,
+                    "dual_bound": zero,
+                },
+            },
+        }
+        response = _CLIENT.post(
+            "/api/v1/reviews",
+            json={"request": blocked_payload, "result": forged},
+        )
+        self.assertEqual(response.status_code, 422)
+        body = response.json()
+        self.assertEqual(body["status"], "missing_measurements")
+        self.assertEqual(
+            {(cell["row"], cell["column"]) for cell in body["blocked_cells"]},
+            {(0, 0), (0, 1)},
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

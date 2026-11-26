@@ -16,12 +16,20 @@ def build_success_body(result: AssessmentResult, request) -> dict[str, Any]:
     return body
 
 
-def calculate(payload: Any) -> dict[str, Any]:
+def calculate(payload: Any, include_certificates: bool = False) -> dict[str, Any]:
     """Parse a raw JSON-like payload, assess it, and return a response dict.
 
     Structured ``AssessmentError`` subclasses are raised for conflict and
     measurement rejection so HTTP and Python callers can handle them.
+
+    When ``include_certificates`` is true, each bound additionally carries an
+    exact dual optimality certificate (``optimality_certificate``) that allows
+    an independent reviewer to confirm optimality without re-solving the
+    min-cost flow.
     """
     request = parse_assessment_request(payload)
-    result = assess(request)
-    return build_success_body(result, request)
+    result = assess(request, include_certificates=include_certificates)
+    body = build_success_body(result, request)
+    if include_certificates:
+        body["certificates_included"] = True
+    return body
